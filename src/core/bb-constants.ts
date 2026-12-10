@@ -66,7 +66,16 @@ export const KEEPALIVE_FRAME = Buffer.from([
 export const KEEPALIVE_INTERVAL_MS = 15000;
 
 // Static XNKEY from XEX header
-export const STATIC_XNKEY = Buffer.from('REDACTED_BO2_STATIC_XNKEY', 'hex');
+function loadStaticXnKey(): Buffer {
+  const hex = (process.env.BO2_STATIC_XNKEY || '').trim();
+  if (!/^[0-9a-fA-F]{32}$/.test(hex)) {
+    console.warn('[bb-constants] BO2_STATIC_XNKEY not configured; using zero key stub');
+    return Buffer.alloc(16);
+  }
+  return Buffer.from(hex, 'hex');
+}
+
+export const STATIC_XNKEY = loadStaticXnKey();
 
 // BO2 title ID
 export const TITLE_ID = 0x415608c3;
