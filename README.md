@@ -17,6 +17,8 @@ OpenPak's Call of Duty: Black Ops II Server.
 
 ## Run
 
+Use Node.js 20.19 or newer for Mongoose 9. Install with `npm ci` and check the TypeScript build with `npm run build`.
+
 ```sh
 npm install
 npm run build
