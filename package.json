@@ -15,7 +15,7 @@
     "@nestjs/common": "^11.1.28",
     "@nestjs/core": "^11.1.28",
     "@nestjs/mongoose": "^11.0.4",
-    "axios": "^1.18.1",
+    "axios": "^1.20.0",
     "mongoose": "^8.16.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"
