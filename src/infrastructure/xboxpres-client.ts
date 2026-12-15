@@ -11,6 +11,7 @@ export interface XboxPresSession {
   flags: number;
   publicSlotsCount: number;
   privateSlotsCount: number;
+  natType?: number;
 }
 
 export interface XboxPresSearchResult {
@@ -22,19 +23,27 @@ export interface XboxPresSearchResult {
   flags: number;
   publicSlotsCount: number;
   privateSlotsCount: number;
+  natType?: number;
 }
 
 @Injectable()
 export class XboxPresClient {
   private readonly logger = new Logger('XboxPresClient');
   private http: AxiosInstance;
-  private readonly baseUrl = 'https://xenia-netplay-2a0298c0e3f4.herokuapp.com';
+  private readonly baseUrl =
+    process.env.XBOXPRES_BASE_URL ||
+    'https://xenia-netplay-2a0298c0e3f4.herokuapp.com';
   private readonly titleHex: string;
 
   constructor() {
+    const headers: Record<string, string> = { 'User-Agent': 'xenia' };
+    const internalToken = (process.env.NETPLAY_INTERNAL_TOKEN || '').trim();
+    if (internalToken) {
+      headers['X-Internal-Auth'] = internalToken;
+    }
     this.http = axios.create({
       timeout: 10000,
-      headers: { 'User-Agent': 'xenia' },
+      headers,
     });
     this.titleHex = TITLE_ID.toString(16).toUpperCase().padStart(8, '0');
   }
@@ -127,6 +136,7 @@ export class XboxPresClient {
       flags: Number(raw.flags) || 0,
       publicSlotsCount: Number(raw.publicSlotsCount || raw.public_slots) || 18,
       privateSlotsCount: Number(raw.privateSlotsCount || raw.private_slots) || 0,
+      natType: Number(raw.natType || raw.nat_type) || 0,
     };
   }
 

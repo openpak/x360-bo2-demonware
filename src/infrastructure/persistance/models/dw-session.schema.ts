@@ -16,8 +16,20 @@ export class DWSession {
   @Prop({ required: true })
   xuid: string;
 
+  @Prop({ required: true, default: '' })
+  ownerConnId: string;
+
+  @Prop({ type: [String], required: false, default: [] })
+  members: string[];
+
   @Prop({ required: true })
   hostIp: string;
+
+  @Prop({ required: false, default: '' })
+  localIp: string;
+
+  @Prop({ required: false, default: 0 })
+  natType: number;
 
   @Prop({ type: Buffer, required: false })
   macAddress: Buffer;

@@ -1,8 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { BBWriter } from '../../core/bb-writer';
 import { BBReader } from '../../core/bb-reader';
-import { BD_NO_ERROR, STATIC_XNKEY } from '../../core/bb-constants';
+import { BD_NO_ERROR, STATIC_XNKEY, TAG } from '../../core/bb-constants';
 import { BBConnection } from '../../core/bb-connection';
+import {
+  isNatCompatible,
+  isSameLan,
+  normalizeNatType,
+} from '../../core/nat-compatibility';
 import { XboxPresClient } from '../../infrastructure/xboxpres-client';
 import { DWSessionRepository } from '../../infrastructure/persistance/repositories/dw-session.repository';
 
@@ -71,6 +76,14 @@ export class MatchmakingHandler {
   private async createSession(op: number, r: BBReader, conn: BBConnection): Promise<void> {
     const w = new BBWriter();
     try {
+      if (!BBConnection.isPrimaryOwnerForXuid(conn)) {
+        this.logger.warn(
+          `[CREATE SESSION DENIED] conn=${conn.id} claimed xuid=${conn.xuid.toString(16)} owned by another live connection`,
+        );
+        conn.replyEmpty(op);
+        return;
+      }
+
       const fields = this.parseSessionFields(r);
       const xuidHex = conn.xuid.toString(16).padStart(16, '0');
       const sessionIdHex = fields.sessionId.toString(16).padStart(16, '0');
@@ -78,7 +91,11 @@ export class MatchmakingHandler {
       await this.sessionRepo.create({
         sessionId: sessionIdHex,
         xuid: xuidHex,
-        hostIp: '',
+        ownerConnId: conn.connectionId,
+        members: [conn.connectionId],
+        hostIp: conn.remoteIp || '',
+        localIp: conn.player.localIp || '',
+        natType: normalizeNatType(conn.player.natType),
         macAddress: conn.player.macAddress || undefined,
         macAddressStr: conn.player.macAddressStr,
         port: 36000,
@@ -93,7 +110,7 @@ export class MatchmakingHandler {
         intFields2: fields.intFields2,
       });
 
-      this.logger.log(`[CREATE SESSION] xuid=${xuidHex} sid=${sessionIdHex} flags=${fields.flags} intFields=[${fields.intFields.join(',')}] float=${fields.floatField ?? 'none'} intFields2=[${fields.intFields2.join(',')}]`);
+      this.logger.log(`[CREATE SESSION] xuid=${xuidHex} sid=${sessionIdHex} conn=${conn.id} flags=${fields.flags} intFields=[${fields.intFields.join(',')}] float=${fields.floatField ?? 'none'} intFields2=[${fields.intFields2.join(',')}]`);
 
       w.u64(fields.sessionId);
       conn.sendTaskReply(op, w.toBuffer(), 1);
@@ -104,6 +121,36 @@ export class MatchmakingHandler {
   }
 
   private async leaveSession(op: number, r: BBReader, conn: BBConnection): Promise<void> {
+    try {
+      const xuidHex = conn.xuid.toString(16).padStart(16, '0');
+      let sessionIdHex: string | null = null;
+
+      if (r.remaining > 0) {
+        const tag = r.peekTag();
+        if (tag === TAG.U64) {
+          sessionIdHex = r.u64().toString(16).padStart(16, '0');
+        } else if (tag === TAG.BLOB) {
+          const blob = r.blob();
+          if (blob.length === 8) {
+            sessionIdHex = blob.readBigUInt64LE(0).toString(16).padStart(16, '0');
+          }
+        }
+      }
+
+      if (sessionIdHex) {
+        const res = await this.sessionRepo.removeMember(sessionIdHex, conn.connectionId);
+        if (res.deleted && res.wasOwner && !BBConnection.hasOtherLiveConnectionForXuid(conn)) {
+          await this.xboxPres.deleteSession(xuidHex);
+        }
+      } else {
+        const res = await this.sessionRepo.removeMemberFromAll(conn.connectionId);
+        if (res.deletedOwnedCount > 0 && !BBConnection.hasOtherLiveConnectionForXuid(conn)) {
+          await this.xboxPres.deleteSession(xuidHex);
+        }
+      }
+    } catch (err) {
+      this.logger.error(`leaveSession: ${err}`);
+    }
     conn.replyEmpty(op);
   }
 
@@ -129,10 +176,16 @@ export class MatchmakingHandler {
       const searcherMac = (conn.player.macAddressStr || '').toLowerCase().replace(/:/g, '');
       const allResults = await this.xboxPres.searchSessions(searcherXuid, maxResults);
 
-      // Filter out searcher's own sessions by MAC (API doesn't return XUID)
+      // Filter out searcher's own sessions by MAC or XUID
       const results = allResults.filter((sess) => {
         const sessMac = (sess.macAddress || '').toLowerCase().replace(/:/g, '');
-        return sessMac !== searcherMac;
+        if (searcherMac && sessMac === searcherMac) {
+          return false;
+        }
+        if (sess.xuid && sess.xuid.toLowerCase() === searcherXuid.toLowerCase()) {
+          return false;
+        }
+        return true;
       });
 
       this.logger.log(`searchSessions: xuid=${searcherXuid} mac=${searcherMac} mode=${mode} max=${maxResults} → ${results.length} sessions (filtered from ${allResults.length})`);
@@ -145,6 +198,7 @@ export class MatchmakingHandler {
         if (s.sessionId) storedMap.set(s.sessionId, s);
       }
 
+      let writtenCount = 0;
       for (const sess of results) {
         // Session ID
         const sid = BigInt('0x' + (sess.sessionId || '0'));
@@ -152,6 +206,20 @@ export class MatchmakingHandler {
 
         // Look up stored session data for XNADDR, XNKEY + fields
         const stored = storedMap.get(sidHex) || null;
+
+        // Enforce NAT compatibility (strict x strict and strict x moderate refused; same-LAN exception)
+        const hostNat = stored?.natType ?? sess.natType ?? 0;
+        const clientNat = conn.player.natType ?? 0;
+        const sameLan = isSameLan(
+          sess.hostAddress || stored?.hostIp,
+          conn.remoteIp,
+          stored?.localIp,
+          conn.player.localIp,
+        );
+        if (!isNatCompatible(hostNat, clientNat, sameLan)) {
+          this.logger.debug(`  skipping sid=${sidHex} due to NAT incompatibility (host=${hostNat} client=${clientNat})`);
+          continue;
+        }
 
         // Always rebuild XNADDR from API data — game sends zeros in op=1
         const xnaddr = Buffer.alloc(42);
@@ -197,15 +265,11 @@ export class MatchmakingHandler {
         w.u64(sid);
         // 7. BLOB XNKEY (16 bytes)
         w.blob(xnkey);
-        // 8-15. I32 × 8
-        // Build intFields: use stored intFields[0] (or API flags), but override
-        // intFields[1-7] with the search filter values so sessions always match
-        const intFields = stored?.intFields || [sess.flags || 0x3e8, 0, 0x82c, 0, 0, 0, 0, 0];
-        if (searchFilters.length >= 7) {
-          for (let i = 0; i < 7; i++) {
-            intFields[i + 1] = searchFilters[i];
-          }
-        }
+        // 8-15. I32 × 8 — preserve stored session intFields without overwriting with searcher filters
+        const intFields =
+          Array.isArray(stored?.intFields) && stored.intFields.length > 0
+            ? [...stored.intFields]
+            : [sess.flags || 0x3e8, 0, 0x82c, 0, 0, 0, 0, 0];
         for (let i = 0; i < 8; i++) w.i32(intFields[i] || 0);
         // 16. FLOAT
         w.f32(stored?.floatField || 0);
@@ -213,9 +277,10 @@ export class MatchmakingHandler {
         const intFields2 = stored?.intFields2 || [0, 0, 0, 0];
         for (let i = 0; i < 4; i++) w.i32(intFields2[i] || 0);
 
+        writtenCount++;
         this.logger.log(`  session sid=${sidHex} host=${sess.hostAddress}:${sess.port} mac=${sess.macAddress} xnkey=${stored?.xnkey ? 'stored' : 'static'} intFields=[${intFields.join(',')}] intFields2=[${intFields2.join(',')}]`);
       }
-      conn.sendTaskReply(op, w.toBuffer(), results.length);
+      conn.sendTaskReply(op, w.toBuffer(), writtenCount);
     } catch (err) {
       this.logger.error(`searchSessions: ${err}`);
       conn.replyEmpty(op);
@@ -226,14 +291,25 @@ export class MatchmakingHandler {
     // op=12 body format may differ from op=1 — parse what we can, ignore errors
     try {
       const fields = this.parseSessionFields(r);
+      const xuidHex = conn.xuid.toString(16).padStart(16, '0');
       const sessionIdHex = fields.sessionId.toString(16).padStart(16, '0');
-      await this.sessionRepo.update(sessionIdHex, {
-        xnkey: Buffer.from(fields.xnkey),
-        xnaddr: Buffer.from(fields.xnaddr),
-        intFields: fields.intFields,
-        floatField: fields.floatField,
-        intFields2: fields.intFields2,
-      });
+      const updated = await this.sessionRepo.update(
+        sessionIdHex,
+        conn.connectionId,
+        xuidHex,
+        {
+          xnkey: Buffer.from(fields.xnkey),
+          xnaddr: Buffer.from(fields.xnaddr),
+          intFields: fields.intFields,
+          floatField: fields.floatField,
+          intFields2: fields.intFields2,
+        },
+      );
+      if (!updated) {
+        this.logger.warn(
+          `[UPDATE SESSION DENIED] conn=${conn.id} xuid=${xuidHex} does not own sid=${sessionIdHex}`,
+        );
+      }
     } catch {
       // Parse may fail — op=12 format can differ from op=1
       // Python code also catches and ignores, then replies empty
@@ -243,7 +319,13 @@ export class MatchmakingHandler {
 
   async onDisconnect(conn: BBConnection): Promise<void> {
     const xuidHex = conn.xuid.toString(16).padStart(16, '0');
-    await this.sessionRepo.deleteByXuid(xuidHex);
-    await this.xboxPres.deleteSession(xuidHex);
+    const deletedOwned = await this.sessionRepo.deleteByOwnerConnId(conn.connectionId);
+    const memberCleanup = await this.sessionRepo.removeMemberFromAll(conn.connectionId);
+    if (
+      (deletedOwned > 0 || memberCleanup.deletedOwnedCount > 0) &&
+      !BBConnection.hasOtherLiveConnectionForXuid(conn)
+    ) {
+      await this.xboxPres.deleteSession(xuidHex);
+    }
   }
 }

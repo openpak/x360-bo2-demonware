@@ -1,5 +1,7 @@
 import { Socket } from 'net';
+import { randomUUID } from 'crypto';
 import { Logger } from '@nestjs/common';
+import { normalizeIpv4 } from './nat-compatibility';
 import {
   TAG,
   STAGE_CONNECTED,
@@ -28,6 +30,8 @@ export interface PlayerState {
   groupIds: number[];
   connectTime: number;
   serviceCallTimes: number[];
+  natType?: number;
+  localIp?: string;
 }
 
 export class BBConnection {
@@ -35,6 +39,7 @@ export class BBConnection {
   private socket: Socket;
   private remoteAddr: string;
   private connId: number;
+  public readonly connectionId: string;
   private dispatcher: ServiceDispatcher;
 
   // Connection state
@@ -67,11 +72,13 @@ export class BBConnection {
   private static connIdCounter = 0;
   private static activeConnections: BBConnection[] = [];
   private static ipConnections: Map<string, number> = new Map();
+  private static xuidOwners: Map<bigint, BBConnection> = new Map();
 
   constructor(socket: Socket, dispatcher: ServiceDispatcher) {
     this.socket = socket;
     this.dispatcher = dispatcher;
     this.connId = ++BBConnection.connIdCounter;
+    this.connectionId = randomUUID();
     this.remoteAddr = `${socket.remoteAddress}:${socket.remotePort}`;
 
     // Track per-IP connections
@@ -81,12 +88,28 @@ export class BBConnection {
     BBConnection.activeConnections.push(this);
   }
 
+  get id(): number {
+    return this.connId;
+  }
+
+  get remoteIp(): string {
+    return normalizeIpv4(this.socket.remoteAddress) || '';
+  }
+
   get xuid(): bigint {
     return this.player.xuid;
   }
 
   get isAuthenticated(): boolean {
     return this.player.stage === STAGE_AUTHENTICATED;
+  }
+
+  get isXuidOwner(): boolean {
+    return (
+      this.isAuthenticated &&
+      this.player.xuid !== 0n &&
+      BBConnection.xuidOwners.get(this.player.xuid) === this
+    );
   }
 
   start(): void {
@@ -173,6 +196,17 @@ export class BBConnection {
       this.player.gamertag = authProof.subarray(0x21, gtEnd > 0x21 ? gtEnd : 0x21).toString('ascii').replace(/\0+$/, '');
       this.player.titleId = authProof.readUInt16LE(0x05);
       this.player.stage = STAGE_AUTHENTICATED;
+
+      if (this.player.xuid !== 0n) {
+        const currentOwner = BBConnection.xuidOwners.get(this.player.xuid);
+        if (!currentOwner || !currentOwner.alive) {
+          BBConnection.xuidOwners.set(this.player.xuid, this);
+        } else if (currentOwner !== this) {
+          this.logger.warn(
+            `[${this.connId}] duplicate XUID claim xuid=${this.player.xuid.toString(16)}; keeping ownership on conn ${currentOwner.connId}`,
+          );
+        }
+      }
 
       this.logger.log(
         `[${this.connId}] auth: xuid=${this.player.xuid.toString(16)} gt="${this.player.gamertag}" title=${this.player.titleId.toString(16)}`,
@@ -280,6 +314,9 @@ export class BBConnection {
   }
 
   private cleanup(): void {
+    if (!this.alive) {
+      return;
+    }
     this.alive = false;
     if (this.keepaliveTimer) {
       clearInterval(this.keepaliveTimer);
@@ -289,6 +326,11 @@ export class BBConnection {
     // Remove from active connections
     const idx = BBConnection.activeConnections.indexOf(this);
     if (idx >= 0) BBConnection.activeConnections.splice(idx, 1);
+
+    // Release XUID ownership only if this connection is the registered owner
+    if (this.player.xuid !== 0n && BBConnection.xuidOwners.get(this.player.xuid) === this) {
+      BBConnection.xuidOwners.delete(this.player.xuid);
+    }
 
     // Decrement per-IP count
     const ipKey = this.socket.remoteAddress || '';
@@ -328,5 +370,18 @@ export class BBConnection {
 
   static get allActiveConnections(): readonly BBConnection[] {
     return BBConnection.activeConnections;
+  }
+
+  static hasOtherLiveConnectionForXuid(conn: BBConnection): boolean {
+    if (conn.player.xuid === 0n) return false;
+    return BBConnection.activeConnections.some(
+      (c) => c !== conn && c.alive && c.isAuthenticated && c.player.xuid === conn.player.xuid,
+    );
+  }
+
+  static isPrimaryOwnerForXuid(conn: BBConnection): boolean {
+    if (!conn.isAuthenticated || conn.player.xuid === 0n) return false;
+    const owner = BBConnection.xuidOwners.get(conn.player.xuid);
+    return !owner || owner === conn;
   }
 }
